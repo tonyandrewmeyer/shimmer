@@ -140,6 +140,45 @@ class TestServiceParity:
         # both clients must raise APIError("no default services").
         assert_same_outcome(twins, lambda cl: cl.autostart_services(timeout=0))
 
+    def test_start_services_positional_timeout_and_delay(self, twins_no_checks: Twins):
+        # ops.pebble.Client takes timeout and delay positionally, so the same
+        # call must work on both clients.
+        s = twins_no_checks.socket.start_services(["test-service"], 0, 0.5)
+        c = twins_no_checks.cli.start_services(["test-service"], 0, 0.5)
+        assert str(s) == str(c)
+
+    @pytest.mark.parametrize("method", ["start_services", "stop_services", "restart_services"])
+    def test_services_action_empty_list(self, twins: Twins, method: str):
+        # ops.pebble.Client posts the empty list and surfaces the daemon's 400;
+        # shimmer must raise the same APIError rather than a ValueError.
+        assert_same_api_error(twins, lambda cl: getattr(cl, method)([], 0))
+
+    @pytest.mark.parametrize("method", ["start_services", "stop_services", "restart_services"])
+    def test_services_action_rejects_str(self, twins: Twins, method: str):
+        # A bare string must be a TypeError on both, not one service per
+        # character (which the CLI would happily act on).
+        socket_exc, cli_exc = assert_same_exception(
+            twins, lambda cl: getattr(cl, method)("test-service", 0)
+        )
+        assert isinstance(cli_exc, TypeError)
+        assert str(cli_exc) == str(socket_exc)
+
+    @pytest.mark.parametrize("method", ["start_services", "stop_services", "restart_services"])
+    def test_services_action_rejects_non_str_name(self, twins: Twins, method: str):
+        socket_exc, cli_exc = assert_same_exception(twins, lambda cl: getattr(cl, method)([1], 0))
+        assert isinstance(cli_exc, TypeError)
+        assert str(cli_exc) == str(socket_exc)
+
+    def test_send_signal_empty_list(self, twins: Twins):
+        assert_same_api_error(twins, lambda cl: cl.send_signal("SIGCONT", []))
+
+    def test_send_signal_rejects_str(self, twins: Twins):
+        socket_exc, cli_exc = assert_same_exception(
+            twins, lambda cl: cl.send_signal("SIGCONT", "test-service")
+        )
+        assert isinstance(cli_exc, TypeError)
+        assert str(cli_exc) == str(socket_exc)
+
     def test_send_signal(self, twins: Twins):
         for client in twins.both:
             client.start_services(["test-service"])
@@ -178,6 +217,26 @@ class TestCheckParity:
         # test-check is already running, so nothing changes -> both return [].
         s, c = both_results(twins, lambda cl: cl.start_checks(["test-check"]))
         assert s == c
+
+
+class TestCheckActionArgumentParity:
+    @pytest.mark.parametrize("method", ["start_checks", "stop_checks"])
+    def test_checks_action_empty_list(self, twins: Twins, method: str):
+        assert_same_api_error(twins, lambda cl: getattr(cl, method)([]))
+
+    @pytest.mark.parametrize("method", ["start_checks", "stop_checks"])
+    def test_checks_action_rejects_str(self, twins: Twins, method: str):
+        socket_exc, cli_exc = assert_same_exception(
+            twins, lambda cl: getattr(cl, method)("test-check")
+        )
+        assert isinstance(cli_exc, TypeError)
+        assert str(cli_exc) == str(socket_exc)
+
+    @pytest.mark.parametrize("method", ["start_checks", "stop_checks"])
+    def test_checks_action_rejects_non_str_name(self, twins: Twins, method: str):
+        socket_exc, cli_exc = assert_same_exception(twins, lambda cl: getattr(cl, method)([1]))
+        assert isinstance(cli_exc, TypeError)
+        assert str(cli_exc) == str(socket_exc)
 
 
 class TestFileParity:
