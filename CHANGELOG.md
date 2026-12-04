@@ -1,3 +1,29 @@
+# 2026-12-02
+
+Bug fixes and packaging:
+
+- `start_services()`, `stop_services()`, `restart_services()`,
+  `replan_services()` and `autostart_services()` again accept `timeout` and
+  `delay` positionally, as `ops.pebble.Client` does. They had become
+  keyword-only, so a call such as `client.start_services(["svc"], 60.0)` --
+  valid against `ops.pebble.Client` -- raised `TypeError`.
+- `delay` on those methods is now the interval between polls while waiting for
+  the change, as it is for `ops.pebble.Client`, and defaults to 0.1 seconds.
+  Previously it was slept *before* the action was submitted and defaulted to no
+  sleep at all, so passing `delay` both delayed the action and left the wait
+  polling at its own default.
+- Passing a bare string where a list of names is expected now raises
+  `TypeError`, as `ops.pebble.Client` does. `start_services("svc")` previously
+  iterated the string and ran `pebble start s v c`; a name that was not a
+  string was passed straight to the CLI. This applies to `start_services()`,
+  `stop_services()`, `restart_services()`, `send_signal()`, `start_checks()`
+  and `stop_checks()`.
+- An empty list of services or checks now raises `APIError` with status 400 and
+  Pebble's own message (for example `must specify services for start action`),
+  as `ops.pebble.Client` does, rather than `ValueError`. This affects
+  `start_services()`, `stop_services()`, `restart_services()`, `send_signal()`,
+  `start_checks()` and `stop_checks()`.
+
 # 2026-11-24
 
 Bug fixes and packaging:
