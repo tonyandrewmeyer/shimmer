@@ -514,9 +514,97 @@ class TestPebbleCliClient:
         ]
 
     def test_start_services_empty_list(self, client: PebbleCliClient):
-        """Test starting services with empty list raises error."""
-        with pytest.raises(ValueError, match="services list cannot be empty"):
+        """An empty service list is the daemon's 400, as ops.pebble.Client reports it."""
+        with pytest.raises(ops.pebble.APIError) as exc_info:
             client.start_services([])
+        assert exc_info.value.code == 400
+        assert exc_info.value.message == "must specify services for start action"
+
+    @pytest.mark.parametrize(
+        ("method", "action"),
+        [("start_services", "start"), ("stop_services", "stop"), ("restart_services", "restart")],
+    )
+    def test_services_action_empty_list(self, client: PebbleCliClient, method: str, action: str):
+        """Each service action names itself in the daemon's empty-list error."""
+        with pytest.raises(ops.pebble.APIError) as exc_info:
+            getattr(client, method)([])
+        assert exc_info.value.code == 400
+        assert exc_info.value.message == f"must specify services for {action} action"
+
+    @pytest.mark.parametrize(
+        "method",
+        ["start_services", "stop_services", "restart_services"],
+    )
+    def test_services_action_rejects_str(
+        self, mock_subprocess: Mock, client: PebbleCliClient, method: str
+    ):
+        """A bare string is a TypeError, not one service per character.
+
+        Without the guard ops.pebble.Client has, ``start_services("svc")``
+        would run ``pebble start s v c``.
+        """
+        with pytest.raises(TypeError, match=r"services must be of type Iterable\[str\], not str"):
+            getattr(client, method)("service1")
+        mock_subprocess.run.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "method",
+        ["start_services", "stop_services", "restart_services"],
+    )
+    def test_services_action_rejects_non_str_name(
+        self, mock_subprocess: Mock, client: PebbleCliClient, method: str
+    ):
+        """A non-string service name is a TypeError rather than reaching argv."""
+        with pytest.raises(TypeError, match="service names must be str, not int"):
+            getattr(client, method)([1])
+        mock_subprocess.run.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "method",
+        ["start_services", "stop_services", "restart_services"],
+    )
+    def test_services_action_timeout_and_delay_are_positional(
+        self, mock_subprocess: Mock, client: PebbleCliClient, mocker: MockerFixture, method: str
+    ):
+        """``timeout`` and ``delay`` can be passed positionally, as in ops.pebble.Client."""
+        mock_subprocess.run.return_value.stdout = "42"
+        wait = mocker.patch.object(client, "wait_change")
+
+        change_id = getattr(client, method)(["service1"], 60.0, 0.5)
+
+        assert change_id == ops.pebble.ChangeID("42")
+        wait.assert_called_once_with(ops.pebble.ChangeID("42"), timeout=60.0, delay=0.5)
+
+    def test_services_action_delay_is_the_poll_interval(
+        self, mock_subprocess: Mock, client: PebbleCliClient, mocker: MockerFixture
+    ):
+        """``delay`` is handed to wait_change, not slept before the action.
+
+        ops.pebble.Client passes ``delay`` straight through to ``wait_change``
+        as its polling interval; it must not become a sleep before the change
+        is even submitted.
+        """
+        mock_subprocess.run.return_value.stdout = "42"
+        wait = mocker.patch.object(client, "wait_change")
+        sleep = mocker.patch("shimmer._client.time.sleep")
+
+        client.start_services(["service1"], delay=5.0)
+
+        sleep.assert_not_called()
+        assert wait.call_args.kwargs["delay"] == 5.0
+
+    def test_replan_services_delay_is_the_poll_interval(
+        self, mock_subprocess: Mock, client: PebbleCliClient, mocker: MockerFixture
+    ):
+        """replan_services passes ``delay`` through to wait_change too."""
+        mock_subprocess.run.return_value.stdout = "42"
+        wait = mocker.patch.object(client, "wait_change")
+        sleep = mocker.patch("shimmer._client.time.sleep")
+
+        client.replan_services(60.0, 0.5)
+
+        sleep.assert_not_called()
+        wait.assert_called_once_with(ops.pebble.ChangeID("42"), timeout=60.0, delay=0.5)
 
     def test_stop_services(
         self, mock_subprocess: Mock, client: PebbleCliClient, mocker: MockerFixture
@@ -571,6 +659,19 @@ class TestPebbleCliClient:
         """Test that an invalid signal name raises ValueError."""
         with pytest.raises(ValueError, match="Invalid signal name"):
             client.send_signal("NOTASIGNAL", ["service1"])
+
+    def test_send_signal_empty_list(self, client: PebbleCliClient):
+        """An empty service list is the daemon's 400, as ops.pebble.Client reports it."""
+        with pytest.raises(ops.pebble.APIError) as exc_info:
+            client.send_signal("TERM", [])
+        assert exc_info.value.code == 400
+        assert exc_info.value.message == "must specify one or more services"
+
+    def test_send_signal_rejects_str(self, mock_subprocess: Mock, client: PebbleCliClient):
+        """A bare string is a TypeError, not one service per character."""
+        with pytest.raises(TypeError, match=r"services must be of type Iterable\[str\], not str"):
+            client.send_signal("TERM", "service1")
+        mock_subprocess.run.assert_not_called()
 
     def test_send_signal_int(self, mock_subprocess: Mock, client: PebbleCliClient):
         """Test sending signal by number."""
@@ -1802,26 +1903,36 @@ class TestEdgeCases:
         return PebbleCliClient(pebble_binary="mock-pebble")
 
     def test_empty_service_lists(self, client: PebbleCliClient):
-        """Test methods with empty service lists."""
-        with pytest.raises(ValueError):
-            client.start_services([])
-
-        with pytest.raises(ValueError):
-            client.stop_services([])
-
-        with pytest.raises(ValueError):
-            client.restart_services([])
-
-        with pytest.raises(ValueError):
-            client.send_signal("TERM", [])
+        """Empty service lists raise APIError 400, as ops.pebble.Client does."""
+        for call in (
+            lambda: client.start_services([]),
+            lambda: client.stop_services([]),
+            lambda: client.restart_services([]),
+            lambda: client.send_signal("TERM", []),
+        ):
+            with pytest.raises(ops.pebble.APIError) as exc_info:
+                call()
+            assert exc_info.value.code == 400
 
     def test_empty_check_lists(self, client: PebbleCliClient):
-        """Test methods with empty check lists."""
-        with pytest.raises(ValueError):
-            client.start_checks([])
+        """Empty check lists raise APIError 400, as ops.pebble.Client does."""
+        for method, action in (("start_checks", "start"), ("stop_checks", "stop")):
+            with pytest.raises(ops.pebble.APIError) as exc_info:
+                getattr(client, method)([])
+            assert exc_info.value.code == 400
+            assert exc_info.value.message == f"must specify checks for {action} action"
 
-        with pytest.raises(ValueError):
-            client.stop_checks([])
+    @pytest.mark.parametrize("method", ["start_checks", "stop_checks"])
+    def test_check_lists_reject_str(self, client: PebbleCliClient, method: str):
+        """A bare string is a TypeError, not one check per character."""
+        with pytest.raises(TypeError, match=r"checks must be of type Iterable\[str\], not str"):
+            getattr(client, method)("check1")
+
+    @pytest.mark.parametrize("method", ["start_checks", "stop_checks"])
+    def test_check_lists_reject_non_str_name(self, client: PebbleCliClient, method: str):
+        """A non-string check name is a TypeError rather than reaching argv."""
+        with pytest.raises(TypeError, match="check names must be str, not int"):
+            getattr(client, method)([1])
 
     @patch("shimmer._process.subprocess.run")
     def test_malformed_output_parsing(self, mock_run: Mock, client: PebbleCliClient):

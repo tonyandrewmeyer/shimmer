@@ -330,7 +330,36 @@ class PebbleCliClient:
         result = self._run_command(["plan"])
         return Plan(yaml.safe_load(result.stdout))
 
-    def _run_change_command(self, cmd: list[str], timeout: float) -> ChangeID:
+    @staticmethod
+    def _validated_names(
+        names: Iterable[str],
+        *,
+        kind: str,
+        atom_types: tuple[type, ...],
+    ) -> list[str]:
+        """Check ``names`` the way ops.pebble.Client does, and return it as a list.
+
+        ops.pebble.Client rejects a bare string (which would otherwise be
+        iterated one character at a time) and any element that is not a
+        ``str``, with ``TypeError``. Without these checks a string reaches the
+        CLI as one argument per character -- ``start_services("svc")`` would run
+        ``pebble start s v c`` -- and a non-string element is passed straight
+        into ``argv``.
+
+        ``atom_types`` mirrors ops exactly, which is not quite consistent
+        between the two families it has: the services guard rejects ``bytes``
+        as well as ``str``, the checks guard only ``str``. The messages are the
+        ones ops raises, so a caller matching on them sees no difference.
+        """
+        if isinstance(names, atom_types) or not hasattr(names, "__iter__"):
+            raise TypeError(f"{kind}s must be of type Iterable[str], not {type(names).__name__}")
+        name_list = list(names)
+        for name in name_list:
+            if not isinstance(name, str):
+                raise TypeError(f"{kind} names must be str, not {type(name).__name__}")
+        return name_list
+
+    def _run_change_command(self, cmd: list[str], timeout: float, delay: float) -> ChangeID:
         """Run a change-producing command and return its real change ID.
 
         ``pebble`` only prints the change ID when invoked with ``--no-wait``
@@ -338,23 +367,48 @@ class PebbleCliClient:
         always returns the real change ID -- we always pass ``--no-wait`` to
         capture the ID, then wait for the change ourselves when the caller asked
         us to (``timeout`` greater than zero).
+
+        ``delay`` is the polling interval while waiting, as it is for
+        ops.pebble.Client, which passes it through to ``wait_change``.
         """
         result = self._run_command([*cmd, "--no-wait"])
         change_id = ChangeID(result.stdout.strip())
         if timeout:
-            self.wait_change(change_id, timeout=timeout)
+            self.wait_change(change_id, timeout=timeout, delay=delay)
         return change_id
+
+    def _run_services_action(
+        self,
+        action: str,
+        services: Iterable[str],
+        timeout: float,
+        delay: float,
+    ) -> ChangeID:
+        """Run a ``pebble`` subcommand that acts on a non-empty list of services.
+
+        The daemon rejects an empty list with a 400, so ops.pebble.Client --
+        which posts whatever it is given -- raises ``APIError`` rather than
+        validating client-side. The CLI never gets that far (it would act on no
+        services at all), so the error is reproduced here.
+        """
+        service_list = self._validated_names(services, kind="service", atom_types=(str, bytes))
+        if not service_list:
+            raise self._api_error(
+                http.HTTPStatus.BAD_REQUEST, f"must specify services for {action} action"
+            )
+        return self._run_change_command([action, *service_list], timeout, delay)
 
     def replan_services(
         self,
-        *,
         timeout: float = 30.0,
-        delay: float | None = None,
+        delay: float = 0.1,
     ) -> ChangeID:
-        """Replan services."""
-        if delay is not None:
-            time.sleep(delay)
-        return self._run_change_command(["replan"], timeout)
+        """Replan services.
+
+        ``timeout`` and ``delay`` are positional-or-keyword, and ``delay`` is
+        the polling interval while waiting, both as in ops.pebble.Client.
+        """
+        return self._run_change_command(["replan"], timeout, delay)
 
     def get_services(self, names: Iterable[str] | None = None) -> list[ServiceInfo]:
         """Get service status information."""
@@ -369,56 +423,34 @@ class PebbleCliClient:
     def start_services(
         self,
         services: Iterable[str],
-        *,
         timeout: float = 30.0,
-        delay: float | None = None,
+        delay: float = 0.1,
     ) -> ChangeID:
         """Start services."""
-        if delay is not None:
-            time.sleep(delay)
-
-        service_list = list(services)
-        if not service_list:
-            raise ValueError("services list cannot be empty")
-        return self._run_change_command(["start", *service_list], timeout)
+        return self._run_services_action("start", services, timeout, delay)
 
     def stop_services(
         self,
         services: Iterable[str],
-        *,
         timeout: float = 30.0,
-        delay: float | None = None,
+        delay: float = 0.1,
     ) -> ChangeID:
         """Stop services."""
-        if delay is not None:
-            time.sleep(delay)
-
-        service_list = list(services)
-        if not service_list:
-            raise ValueError("services list cannot be empty")
-        return self._run_change_command(["stop", *service_list], timeout)
+        return self._run_services_action("stop", services, timeout, delay)
 
     def restart_services(
         self,
         services: Iterable[str],
-        *,
         timeout: float = 30.0,
-        delay: float | None = None,
+        delay: float = 0.1,
     ) -> ChangeID:
         """Restart services."""
-        if delay is not None:
-            time.sleep(delay)
-
-        service_list = list(services)
-        if not service_list:
-            raise ValueError("services list cannot be empty")
-        return self._run_change_command(["restart", *service_list], timeout)
+        return self._run_services_action("restart", services, timeout, delay)
 
     def autostart_services(
         self,
-        *,
         timeout: float = 30.0,
-        delay: float | None = None,
+        delay: float = 0.1,
     ) -> ChangeID:
         """Start all startup-enabled services."""
         # There's no direct CLI equivalent; `replan` starts enabled services.
@@ -447,9 +479,11 @@ class PebbleCliClient:
         services: Iterable[str],
     ) -> None:
         """Send signal to services."""
-        service_list = list(services)
+        service_list = self._validated_names(services, kind="service", atom_types=(str, bytes))
         if not service_list:
-            raise ValueError("services list cannot be empty")
+            # The daemon's error for an empty list, which ops.pebble.Client
+            # surfaces because it posts the list without checking it.
+            raise self._api_error(http.HTTPStatus.BAD_REQUEST, "must specify one or more services")
 
         if isinstance(sig, int):
             sig_name = signal.Signals(sig).name
@@ -496,9 +530,11 @@ class PebbleCliClient:
         Like ops.pebble.Client, checks that were already running are not
         included in the result.
         """
-        check_list = list(checks)
+        check_list = self._validated_names(checks, kind="check", atom_types=(str,))
         if not check_list:
-            raise ValueError("checks list cannot be empty")
+            raise self._api_error(
+                http.HTTPStatus.BAD_REQUEST, "must specify checks for start action"
+            )
 
         # Only inactive checks transition to running, so they are the ones the
         # API reports as changed.
@@ -512,9 +548,11 @@ class PebbleCliClient:
         Like ops.pebble.Client, checks that were already inactive are not
         included in the result.
         """
-        check_list = list(checks)
+        check_list = self._validated_names(checks, kind="check", atom_types=(str,))
         if not check_list:
-            raise ValueError("checks list cannot be empty")
+            raise self._api_error(
+                http.HTTPStatus.BAD_REQUEST, "must specify checks for stop action"
+            )
 
         # Only running checks transition to inactive, so they are the ones the
         # API reports as changed.
